@@ -1,0 +1,15 @@
+name: ram-svd
+channels:
+  - pytorch
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pytorch>=2.3
+  - cpuonly
+  - protobuf>=4
+  - safetensors>=0.4
+  - pip:
+      - transformers>=4.45
+      - accelerate>=0.34
+      - sentencepiece>=0.2
