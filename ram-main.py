@@ -398,7 +398,54 @@ def summarize_raw_cross_agent_pairs(atoms, num_agents: int, subspace_sim_thresho
     }
 
 
-def cluster_subspace_atoms(atoms, num_agents: int, subspace_sim_threshold: float):
+def collect_positive_cross_agent_similarities(atoms):
+    similarities = []
+    if len(atoms) < 2:
+        return similarities
+
+    for atom_idx, atom in enumerate(atoms):
+        for other_atom in atoms[atom_idx + 1:]:
+            if atom["agent_idx"] == other_atom["agent_idx"]:
+                continue
+
+            abs_similarity, signed_similarity, _, _ = compute_atom_similarity(atom, other_atom)
+            if signed_similarity > 0.0:
+                similarities.append(abs_similarity)
+
+    return similarities
+
+
+def compute_effective_subspace_threshold(
+    atoms,
+    num_agents: int,
+    base_threshold: float,
+    adaptive_quantile: float,
+    adaptive_floor: float,
+    adaptive_ceiling: float,
+):
+    effective_threshold = float(base_threshold)
+    similarity_values = collect_positive_cross_agent_similarities(atoms)
+
+    if adaptive_quantile <= 0.0 or num_agents < 2 or not similarity_values:
+        return effective_threshold, similarity_values
+
+    quantile = max(0.0, min(1.0, adaptive_quantile))
+    floor = max(0.0, min(1.0, adaptive_floor))
+    ceiling = max(floor, min(1.0, adaptive_ceiling))
+    adaptive_value = float(torch.quantile(torch.tensor(similarity_values, dtype=torch.float32), quantile).item())
+    adaptive_value = max(floor, min(ceiling, adaptive_value))
+    # Keep explicit CLI threshold as an upper bound so existing threshold sweeps
+    # remain meaningful; adaptive mode mainly relaxes overly strict defaults.
+    effective_threshold = min(float(base_threshold), adaptive_value)
+    return effective_threshold, similarity_values
+
+
+def cluster_subspace_atoms(
+    atoms,
+    num_agents: int,
+    subspace_sim_threshold: float,
+    shared_min_agents: int,
+):
     clusters = []
     private_atoms_by_agent = {idx: [] for idx in range(num_agents)}
 
@@ -437,7 +484,7 @@ def cluster_subspace_atoms(atoms, num_agents: int, subspace_sim_threshold: float
     for cluster in clusters:
         distinct_agents = sorted({member["agent_idx"] for member in cluster["members"]})
         cluster["distinct_agents"] = distinct_agents
-        if len(distinct_agents) >= 2:
+        if len(distinct_agents) >= shared_min_agents:
             shared_clusters.append(cluster)
         else:
             for member in cluster["members"]:
@@ -529,6 +576,58 @@ def merge_shared_cluster(
     return merged_matrix, left, right, cluster_stats
 
 
+def compute_shared_cluster_gate(
+    merged_matrix: torch.Tensor,
+    diffs: torch.Tensor,
+    distinct_agents: list[int],
+    shared_min_support: float,
+):
+    denom = float((merged_matrix * merged_matrix).sum().item())
+    if denom <= 0.0 or not distinct_agents:
+        return 0.0, {
+            "support_ratio": 0.0,
+            "pos_mass": 0.0,
+            "neg_mass": 0.0,
+            "consensus_score": 0.0,
+            "projection_coeff_mean": 0.0,
+            "projection_coeff_std": 0.0,
+        }
+
+    coeffs = []
+    for agent_idx in distinct_agents:
+        coeff = float((diffs[agent_idx] * merged_matrix).sum().item() / denom)
+        coeffs.append(coeff)
+
+    if not coeffs:
+        return 0.0, {
+            "support_ratio": 0.0,
+            "pos_mass": 0.0,
+            "neg_mass": 0.0,
+            "consensus_score": 0.0,
+            "projection_coeff_mean": 0.0,
+            "projection_coeff_std": 0.0,
+        }
+
+    pos_mass = sum(max(value, 0.0) for value in coeffs)
+    neg_mass = sum(max(-value, 0.0) for value in coeffs)
+    support_ratio = sum(1 for value in coeffs if value > 0.0) / len(coeffs)
+    denom_mass = pos_mass + neg_mass + 1e-8
+    consensus_score = max(0.0, (pos_mass - neg_mass) / denom_mass)
+    if support_ratio < shared_min_support:
+        consensus_score = 0.0
+
+    coeff_tensor = torch.tensor(coeffs, dtype=torch.float32)
+    gate_stats = {
+        "support_ratio": support_ratio,
+        "pos_mass": pos_mass,
+        "neg_mass": neg_mass,
+        "consensus_score": consensus_score,
+        "projection_coeff_mean": float(coeff_tensor.mean().item()),
+        "projection_coeff_std": float(coeff_tensor.std(unbiased=False).item()),
+    }
+    return consensus_score, gate_stats
+
+
 def build_elementwise_fallback_layer_stats(
     diffs: torch.Tensor,
     num_agents: int,
@@ -560,6 +659,11 @@ def build_elementwise_fallback_layer_stats(
         "raw_angle_sum": 0.0,
         "raw_angle_count": 0,
         "raw_mean_angle_deg": 0.0,
+        "effective_subspace_threshold": 0.0,
+        "positive_similarity_count": 0,
+        "shared_gate_mean": 0.0,
+        "dropped_shared_cluster_count": 0,
+        "private_merge_mode": "fallback",
         "clusters": [],
     }
 
@@ -572,6 +676,12 @@ def merge_matrix_parameter_low_rank(
     svd_max_rank: int,
     subspace_sim_threshold: float,
     private_scale: float,
+    adaptive_subspace_quantile: float,
+    adaptive_subspace_floor: float,
+    adaptive_subspace_ceiling: float,
+    shared_min_agents: int,
+    shared_min_support: float,
+    private_merge_mode: str,
     svd_oversample: int,
     svd_niter: int,
 ):
@@ -600,22 +710,32 @@ def merge_matrix_parameter_low_rank(
             per_agent_stats=per_agent_stats,
         )
 
+    effective_subspace_threshold, positive_similarity_values = compute_effective_subspace_threshold(
+        atoms=atoms,
+        num_agents=num_agents,
+        base_threshold=subspace_sim_threshold,
+        adaptive_quantile=adaptive_subspace_quantile,
+        adaptive_floor=adaptive_subspace_floor,
+        adaptive_ceiling=adaptive_subspace_ceiling,
+    )
     raw_pair_stats = summarize_raw_cross_agent_pairs(
         atoms=atoms,
         num_agents=num_agents,
-        subspace_sim_threshold=subspace_sim_threshold,
+        subspace_sim_threshold=effective_subspace_threshold,
     )
 
     clusters, shared_clusters, private_atoms_by_agent = cluster_subspace_atoms(
         atoms=atoms,
         num_agents=num_agents,
-        subspace_sim_threshold=subspace_sim_threshold,
+        subspace_sim_threshold=effective_subspace_threshold,
+        shared_min_agents=max(2, shared_min_agents),
     )
 
     shared_sum = zero.clone()
     shared_left_bases = []
     shared_right_bases = []
     cluster_summaries = []
+    dropped_shared_cluster_count = 0
 
     for cluster in shared_clusters:
         merged_matrix, left_basis, right_basis, cluster_stats = merge_shared_cluster(
@@ -630,6 +750,23 @@ def merge_matrix_parameter_low_rank(
                 private_atoms_by_agent[member["agent_idx"]].append(member)
             continue
 
+        gate_value, gate_stats = compute_shared_cluster_gate(
+            merged_matrix=merged_matrix,
+            diffs=diffs,
+            distinct_agents=cluster["distinct_agents"],
+            shared_min_support=max(0.0, min(1.0, shared_min_support)),
+        )
+        cluster_stats.update(gate_stats)
+        cluster_stats["gate"] = gate_value
+
+        if gate_value <= 0.0:
+            dropped_shared_cluster_count += 1
+            for member in cluster["members"]:
+                private_atoms_by_agent[member["agent_idx"]].append(member)
+            continue
+
+        merged_matrix = merged_matrix * gate_value
+        cluster_stats["shared_norm"] = float(torch.linalg.norm(merged_matrix).item())
         shared_sum = shared_sum + merged_matrix
         shared_left_bases.append(left_basis)
         shared_right_bases.append(right_basis)
@@ -640,13 +777,21 @@ def merge_matrix_parameter_low_rank(
 
     private_sum = zero.clone()
     private_residual_norms = []
-    for agent_idx in range(num_agents):
-        raw_private = zero.clone()
-        for atom in private_atoms_by_agent[agent_idx]:
-            raw_private = raw_private + atom_to_matrix(atom)
-        private_projected = project_out_shared_subspace(raw_private, shared_left, shared_right)
-        private_sum = private_sum + private_projected
-        private_residual_norms.append(float(torch.linalg.norm(private_projected).item()))
+    if private_merge_mode == "ram":
+        private_residuals = []
+        for agent_idx in range(num_agents):
+            private_projected = project_out_shared_subspace(diffs[agent_idx], shared_left, shared_right)
+            private_residuals.append(private_projected)
+            private_residual_norms.append(float(torch.linalg.norm(private_projected).item()))
+        private_sum = merge_elementwise_ties_for_param(torch.stack(private_residuals, dim=0), threshold=threshold)
+    else:
+        for agent_idx in range(num_agents):
+            raw_private = zero.clone()
+            for atom in private_atoms_by_agent[agent_idx]:
+                raw_private = raw_private + atom_to_matrix(atom)
+            private_projected = project_out_shared_subspace(raw_private, shared_left, shared_right)
+            private_sum = private_sum + private_projected
+            private_residual_norms.append(float(torch.linalg.norm(private_projected).item()))
 
     merged_diff = shared_sum + private_scale * private_sum
 
@@ -685,6 +830,13 @@ def merge_matrix_parameter_low_rank(
         "raw_angle_sum": raw_pair_stats["raw_angle_sum"],
         "raw_angle_count": raw_pair_stats["raw_angle_count"],
         "raw_mean_angle_deg": raw_pair_stats["raw_mean_angle_deg"],
+        "effective_subspace_threshold": effective_subspace_threshold,
+        "positive_similarity_count": len(positive_similarity_values),
+        "shared_gate_mean": (
+            0.0 if not cluster_summaries else sum(summary["gate"] for summary in cluster_summaries) / len(cluster_summaries)
+        ),
+        "dropped_shared_cluster_count": dropped_shared_cluster_count,
+        "private_merge_mode": private_merge_mode,
         "clusters": cluster_summaries,
     }
     return merged_diff, layer_stats
@@ -706,6 +858,8 @@ def summarize_arm_svd_stats(arm_svd_stats: dict):
     print(f"[ARM-SVD] Mean raw cross-agent similarity: {global_stats['raw_mean_abs_similarity']:.4f}")
     print(f"[ARM-SVD] Max raw cross-agent similarity: {global_stats['raw_max_abs_similarity']:.4f}")
     print(f"[ARM-SVD] Mean raw cross-agent angle (deg): {global_stats['raw_mean_angle_deg']:.4f}")
+    print(f"[ARM-SVD] Mean effective similarity threshold: {global_stats['mean_effective_subspace_threshold']:.4f}")
+    print(f"[ARM-SVD] Mean shared gate weight: {global_stats['mean_shared_gate']:.4f}")
     print(
         f"[ARM-SVD] Positive-alignment pairs: "
         f"{global_stats['raw_positive_pairs']}/{global_stats['raw_cross_agent_pairs']}"
@@ -713,6 +867,10 @@ def summarize_arm_svd_stats(arm_svd_stats: dict):
     print(
         f"[ARM-SVD] Positive-alignment pairs above threshold: "
         f"{global_stats['raw_threshold_pairs']}/{global_stats['raw_cross_agent_pairs']}"
+    )
+    print(
+        f"[ARM-SVD] Rejected shared clusters (gate<=0): "
+        f"{global_stats['shared_rejected_clusters']}"
     )
     print(f"[ARM-SVD] Shared/private norm ratio: {global_stats['shared_private_norm_ratio']:.4f}")
 
@@ -747,6 +905,12 @@ def stream_agentic_reinforcement_merge_svd(
     svd_max_rank=8,
     subspace_sim_threshold=0.85,
     private_scale=0.5,
+    adaptive_subspace_quantile=0.75,
+    adaptive_subspace_floor=0.2,
+    adaptive_subspace_ceiling=0.85,
+    shared_min_agents=2,
+    shared_min_support=0.67,
+    private_merge_mode="ram",
     svd_oversample=4,
     svd_niter=2,
     save_model=True,
@@ -786,6 +950,12 @@ def stream_agentic_reinforcement_merge_svd(
             "svd_max_rank": svd_max_rank,
             "subspace_sim_threshold": subspace_sim_threshold,
             "private_scale": private_scale,
+            "adaptive_subspace_quantile": adaptive_subspace_quantile,
+            "adaptive_subspace_floor": adaptive_subspace_floor,
+            "adaptive_subspace_ceiling": adaptive_subspace_ceiling,
+            "shared_min_agents": shared_min_agents,
+            "shared_min_support": shared_min_support,
+            "private_merge_mode": private_merge_mode,
             "svd_oversample": svd_oversample,
             "svd_niter": svd_niter,
             "streaming_local_merge": True,
@@ -806,6 +976,9 @@ def stream_agentic_reinforcement_merge_svd(
             "raw_max_abs_similarity": 0.0,
             "raw_mean_angle_deg": 0.0,
             "shared_private_norm_ratio": 0.0,
+            "shared_rejected_clusters": 0,
+            "mean_effective_subspace_threshold": 0.0,
+            "mean_shared_gate": 0.0,
         },
         "layers": {},
     }
@@ -813,6 +986,8 @@ def stream_agentic_reinforcement_merge_svd(
     all_effective_ranks = []
     all_similarities = []
     all_angles = []
+    all_effective_subspace_thresholds = []
+    all_shared_gate_values = []
     raw_abs_similarity_sum = 0.0
     raw_angle_sum = 0.0
     raw_angle_count = 0
@@ -865,6 +1040,12 @@ def stream_agentic_reinforcement_merge_svd(
                             svd_max_rank=svd_max_rank,
                             subspace_sim_threshold=subspace_sim_threshold,
                             private_scale=private_scale,
+                            adaptive_subspace_quantile=adaptive_subspace_quantile,
+                            adaptive_subspace_floor=adaptive_subspace_floor,
+                            adaptive_subspace_ceiling=adaptive_subspace_ceiling,
+                            shared_min_agents=shared_min_agents,
+                            shared_min_support=shared_min_support,
+                            private_merge_mode=private_merge_mode,
                             svd_oversample=svd_oversample,
                             svd_niter=svd_niter,
                         )
@@ -888,6 +1069,7 @@ def stream_agentic_reinforcement_merge_svd(
                     arm_svd_stats["global"]["raw_cross_agent_pairs"] += layer_stats["raw_cross_agent_pair_count"]
                     arm_svd_stats["global"]["raw_positive_pairs"] += layer_stats["raw_positive_pair_count"]
                     arm_svd_stats["global"]["raw_threshold_pairs"] += layer_stats["raw_threshold_pair_count"]
+                    arm_svd_stats["global"]["shared_rejected_clusters"] += layer_stats["dropped_shared_cluster_count"]
                     total_shared_norm += layer_stats["shared_branch_norm"]
                     total_private_norm += layer_stats["private_branch_norm"]
                     raw_abs_similarity_sum += layer_stats["raw_abs_similarity_sum"]
@@ -905,6 +1087,10 @@ def stream_agentic_reinforcement_merge_svd(
                         all_similarities.append(layer_stats["mean_abs_similarity"])
                     if layer_stats["mean_angle_deg"] > 0.0:
                         all_angles.append(layer_stats["mean_angle_deg"])
+                    if layer_stats["effective_subspace_threshold"] > 0.0:
+                        all_effective_subspace_thresholds.append(layer_stats["effective_subspace_threshold"])
+                    if layer_stats["shared_gate_mean"] > 0.0:
+                        all_shared_gate_values.append(layer_stats["shared_gate_mean"])
 
                 if save_model:
                     save_file(
@@ -938,6 +1124,12 @@ def stream_agentic_reinforcement_merge_svd(
     arm_svd_stats["global"]["shared_private_norm_ratio"] = (
         0.0 if total_private_norm == 0.0 else total_shared_norm / total_private_norm
     )
+    arm_svd_stats["global"]["mean_effective_subspace_threshold"] = (
+        0.0 if not all_effective_subspace_thresholds else sum(all_effective_subspace_thresholds) / len(all_effective_subspace_thresholds)
+    )
+    arm_svd_stats["global"]["mean_shared_gate"] = (
+        0.0 if not all_shared_gate_values else sum(all_shared_gate_values) / len(all_shared_gate_values)
+    )
 
     summarize_arm_svd_stats(arm_svd_stats)
     return arm_svd_stats
@@ -951,6 +1143,12 @@ def agentic_reinforcement_merge_svd(
     svd_max_rank=8,
     subspace_sim_threshold=0.85,
     private_scale=0.5,
+    adaptive_subspace_quantile=0.75,
+    adaptive_subspace_floor=0.2,
+    adaptive_subspace_ceiling=0.85,
+    shared_min_agents=2,
+    shared_min_support=0.67,
+    private_merge_mode="ram",
     svd_oversample=4,
     svd_niter=2,
 ):
@@ -982,6 +1180,9 @@ def agentic_reinforcement_merge_svd(
                 "raw_max_abs_similarity": 0.0,
                 "raw_mean_angle_deg": 0.0,
                 "shared_private_norm_ratio": 0.0,
+                "shared_rejected_clusters": 0,
+                "mean_effective_subspace_threshold": 0.0,
+                "mean_shared_gate": 0.0,
             },
             "layers": {},
         }
@@ -993,6 +1194,12 @@ def agentic_reinforcement_merge_svd(
             "svd_max_rank": svd_max_rank,
             "subspace_sim_threshold": subspace_sim_threshold,
             "private_scale": private_scale,
+            "adaptive_subspace_quantile": adaptive_subspace_quantile,
+            "adaptive_subspace_floor": adaptive_subspace_floor,
+            "adaptive_subspace_ceiling": adaptive_subspace_ceiling,
+            "shared_min_agents": shared_min_agents,
+            "shared_min_support": shared_min_support,
+            "private_merge_mode": private_merge_mode,
             "svd_oversample": svd_oversample,
             "svd_niter": svd_niter,
         },
@@ -1012,6 +1219,9 @@ def agentic_reinforcement_merge_svd(
             "raw_max_abs_similarity": 0.0,
             "raw_mean_angle_deg": 0.0,
             "shared_private_norm_ratio": 0.0,
+            "shared_rejected_clusters": 0,
+            "mean_effective_subspace_threshold": 0.0,
+            "mean_shared_gate": 0.0,
         },
         "layers": {},
     }
@@ -1019,6 +1229,8 @@ def agentic_reinforcement_merge_svd(
     all_effective_ranks = []
     all_similarities = []
     all_angles = []
+    all_effective_subspace_thresholds = []
+    all_shared_gate_values = []
     raw_abs_similarity_sum = 0.0
     raw_angle_sum = 0.0
     raw_angle_count = 0
@@ -1040,6 +1252,12 @@ def agentic_reinforcement_merge_svd(
                 svd_max_rank=svd_max_rank,
                 subspace_sim_threshold=subspace_sim_threshold,
                 private_scale=private_scale,
+                adaptive_subspace_quantile=adaptive_subspace_quantile,
+                adaptive_subspace_floor=adaptive_subspace_floor,
+                adaptive_subspace_ceiling=adaptive_subspace_ceiling,
+                shared_min_agents=shared_min_agents,
+                shared_min_support=shared_min_support,
+                private_merge_mode=private_merge_mode,
                 svd_oversample=svd_oversample,
                 svd_niter=svd_niter,
             )
@@ -1061,6 +1279,7 @@ def agentic_reinforcement_merge_svd(
         arm_svd_stats["global"]["raw_cross_agent_pairs"] += layer_stats["raw_cross_agent_pair_count"]
         arm_svd_stats["global"]["raw_positive_pairs"] += layer_stats["raw_positive_pair_count"]
         arm_svd_stats["global"]["raw_threshold_pairs"] += layer_stats["raw_threshold_pair_count"]
+        arm_svd_stats["global"]["shared_rejected_clusters"] += layer_stats["dropped_shared_cluster_count"]
         total_shared_norm += layer_stats["shared_branch_norm"]
         total_private_norm += layer_stats["private_branch_norm"]
         raw_abs_similarity_sum += layer_stats["raw_abs_similarity_sum"]
@@ -1078,6 +1297,10 @@ def agentic_reinforcement_merge_svd(
             all_similarities.append(layer_stats["mean_abs_similarity"])
         if layer_stats["mean_angle_deg"] > 0.0:
             all_angles.append(layer_stats["mean_angle_deg"])
+        if layer_stats["effective_subspace_threshold"] > 0.0:
+            all_effective_subspace_thresholds.append(layer_stats["effective_subspace_threshold"])
+        if layer_stats["shared_gate_mean"] > 0.0:
+            all_shared_gate_values.append(layer_stats["shared_gate_mean"])
 
     for key in base_sd.keys():
         if key not in merged_sd:
@@ -1101,6 +1324,12 @@ def agentic_reinforcement_merge_svd(
     )
     arm_svd_stats["global"]["shared_private_norm_ratio"] = (
         0.0 if total_private_norm == 0.0 else total_shared_norm / total_private_norm
+    )
+    arm_svd_stats["global"]["mean_effective_subspace_threshold"] = (
+        0.0 if not all_effective_subspace_thresholds else sum(all_effective_subspace_thresholds) / len(all_effective_subspace_thresholds)
+    )
+    arm_svd_stats["global"]["mean_shared_gate"] = (
+        0.0 if not all_shared_gate_values else sum(all_shared_gate_values) / len(all_shared_gate_values)
     )
 
     summarize_arm_svd_stats(arm_svd_stats)
@@ -1441,6 +1670,19 @@ def parse_args():
                         help="Similarity threshold for clustering low-rank behavior atoms into shared subspaces")
     parser.add_argument("--private_scale", type=float, default=0.5,
                         help="Scale applied to private residual updates after orthogonal deflation in arm-svd")
+    parser.add_argument("--adaptive_subspace_quantile", type=float, default=0.75,
+                        help="If >0, choose per-layer shared threshold from this quantile of positive cross-agent similarities")
+    parser.add_argument("--adaptive_subspace_floor", type=float, default=0.20,
+                        help="Lower bound for adaptive per-layer shared-threshold selection")
+    parser.add_argument("--adaptive_subspace_ceiling", type=float, default=0.85,
+                        help="Upper bound for adaptive per-layer shared-threshold selection")
+    parser.add_argument("--shared_min_agents", type=int, default=2,
+                        help="Minimum number of distinct agents required for a cluster to be treated as shared")
+    parser.add_argument("--shared_min_support", type=float, default=0.67,
+                        help="Minimum fraction of positive projected coefficients required to keep a shared cluster")
+    parser.add_argument("--private_merge_mode", type=str, default="ram",
+                        choices=["ram", "atom"],
+                        help="Private branch merge strategy: ram=elementwise residual merge, atom=low-rank atom sum")
     parser.add_argument("--svd_oversample", type=int, default=4,
                         help="Oversampling factor used by torch.svd_lowrank in arm-svd")
     parser.add_argument("--svd_niter", type=int, default=2,
@@ -1489,6 +1731,12 @@ if __name__ == "__main__":
             svd_max_rank=args.svd_max_rank,
             subspace_sim_threshold=args.subspace_sim_threshold,
             private_scale=args.private_scale,
+            adaptive_subspace_quantile=args.adaptive_subspace_quantile,
+            adaptive_subspace_floor=args.adaptive_subspace_floor,
+            adaptive_subspace_ceiling=args.adaptive_subspace_ceiling,
+            shared_min_agents=args.shared_min_agents,
+            shared_min_support=args.shared_min_support,
+            private_merge_mode=args.private_merge_mode,
             svd_oversample=args.svd_oversample,
             svd_niter=args.svd_niter,
             save_model=not args.save_diagnostics_only,
@@ -1566,7 +1814,10 @@ if __name__ == "__main__":
             f"svd_energy={args.svd_energy}, "
             f"svd_max_rank={args.svd_max_rank}, "
             f"subspace_sim_threshold={args.subspace_sim_threshold}, "
-            f"private_scale={args.private_scale}..."
+            f"private_scale={args.private_scale}, "
+            f"adaptive_subspace_quantile={args.adaptive_subspace_quantile}, "
+            f"shared_min_support={args.shared_min_support}, "
+            f"private_merge_mode={args.private_merge_mode}..."
         )
         merged_sd, merge_diagnostics = agentic_reinforcement_merge_svd(
             base_sd,
@@ -1576,6 +1827,12 @@ if __name__ == "__main__":
             svd_max_rank=args.svd_max_rank,
             subspace_sim_threshold=args.subspace_sim_threshold,
             private_scale=args.private_scale,
+            adaptive_subspace_quantile=args.adaptive_subspace_quantile,
+            adaptive_subspace_floor=args.adaptive_subspace_floor,
+            adaptive_subspace_ceiling=args.adaptive_subspace_ceiling,
+            shared_min_agents=args.shared_min_agents,
+            shared_min_support=args.shared_min_support,
+            private_merge_mode=args.private_merge_mode,
             svd_oversample=args.svd_oversample,
             svd_niter=args.svd_niter,
         )

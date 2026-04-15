@@ -229,6 +229,10 @@ start_openai_server() {
   local model_path="$1"
   local served_model_name="$2"
   local server_log="$3"
+  local server_pythonpath="${PROJECT_ROOT}"
+  if [[ -n "${PYTHONPATH:-}" ]]; then
+    server_pythonpath="${PROJECT_ROOT}:${PYTHONPATH}"
+  fi
 
   stop_openai_server
 
@@ -248,7 +252,8 @@ start_openai_server() {
   fi
 
   log "Starting ToolUse server: ${cmd[*]}"
-  "${cmd[@]}" >"${server_log}" 2>&1 &
+  log "ToolUse server PYTHONPATH: ${server_pythonpath}"
+  PYTHONPATH="${server_pythonpath}" "${cmd[@]}" >"${server_log}" 2>&1 &
   ACTIVE_SERVER_PID="$!"
 
   wait_for_openai_server \

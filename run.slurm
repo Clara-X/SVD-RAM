@@ -1,31 +1,35 @@
 #!/bin/bash
-#SBATCH -J SVD-RAM                   # 作业名称
-#SBATCH -o /data2/group_王翔/xjh/projects/mrl/logs/SVD_%j.out   # 标准输出文件（%j = 作业ID）
-#SBATCH -e /data2/group_王翔/xjh/projects/mrl/logs/SVD_%j.err   # 标准错误文件
-#SBATCH -p RTX4090                   # 分区名称（可用 A800 / RTX4090 / L40 / A100）
-#SBATCH --qos=normal                 # 服务质量
+#SBATCH -J SVD-RAM-V2-R2
+#SBATCH -o /data2/group_王翔/xjh/projects/mrl/logs/SVD_%j.out
+#SBATCH -e /data2/group_王翔/xjh/projects/mrl/logs/SVD_%j.err
+#SBATCH -p L40
+#SBATCH --qos=normal
 #SBATCH --chdir=/data2/group_王翔/xjh/projects/mrl
-#SBATCH -N 1                         # 申请1个节点
-#SBATCH -n 1                         # 申请1个任务（通常1个任务即可）
-#SBATCH --cpus-per-task=8            # 每个任务分配xxx个CPU核心（根据需求调整）
-#SBATCH --mem=96G                    # 申请xxxGB内存（根据模型大小调整）
-#SBATCH -t 1-00:00:00                # 最长运行 1 天
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=96G
+#SBATCH -t 1-00:00:00
 
-# export VLLM_LOGGING_LEVEL=DEBUG
-# export VLLM_TRACE_FUNCTION=1
+set -euo pipefail
 
-export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
-export MKL_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
 
-# 加载所需模块
 module load Anaconda3/2025.06
-
-# 激活 AlphaRL 环境（如果你已创建）
 source /opt/Software/Anaconda3/etc/profile.d/conda.sh
+# conda activate scripts may reference unset vars (e.g., MKL_INTERFACE_LAYER),
+# which conflicts with `set -u`. Temporarily disable nounset around activation.
+set +u
 conda activate /data2/group_王翔/xjh/projects/mrl/.conda/ram-svd
+set -u
 
-# 切换到项目目录
-cd /data2/group_王翔/xjh/projects/mrl   # 请替换为你的实际路径
+PROJECT_ROOT=/data2/group_王翔/xjh/projects/mrl
+cd "${PROJECT_ROOT}"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%F %T')" "$*"
+}
 
 BASE_MODEL=/backup/group_王翔/xjh/huggingface/hub/models--Qwen--Qwen2.5-7B-Instruct/
 TASK_MODELS=(
@@ -34,37 +38,57 @@ TASK_MODELS=(
   /backup/group_王翔/xjh/huggingface/hub/models--BytedTsinghua-SIA--RL-MemoryAgent-7B/
 )
 
+# 0: 只保存 diagnostics（默认，先筛参）
+# 1: 写完整 merged checkpoint
+BUILD_FULL_MODELS="${BUILD_FULL_MODELS:-0}"
+OUTPUT_BASE="${OUTPUT_BASE:-./MergedModel/ablations_v2_round2}"
+
+# TAG RANK SUBSPACE_SIM PRIVATE_SCALE ADAPT_Q ADAPT_FLOOR ADAPT_CEIL MIN_AGENTS MIN_SUPPORT PRIVATE_MODE
 ABLATIONS=(
-  "rank8_sim010 8 0.10"
-  "rank8_sim050 8 0.05"
-  "rank8_sim020 8 0.02"
-  "rank4_sim010 4 0.10"
-  "rank4_sim050 4 0.05"
-  "rank4_sim020 4 0.02"
+  "v2r2_rank8_sim012_adaptq75_floor002_ceil015_ram         8 0.12 0.50 0.75 0.02 0.15 2 0.67 ram"
+  "v2r2_rank8_sim008_adaptq75_floor001_ceil012_ram         8 0.08 0.50 0.75 0.01 0.12 2 0.67 ram"
+  "v2r2_rank8_sim005_adaptq50_floor001_ceil010_ram         8 0.05 0.50 0.50 0.01 0.10 2 0.67 ram"
+  "v2r2_rank8_sim012_noadapt_ram                            8 0.12 0.50 0.00 0.01 0.15 2 0.67 ram"
+  "v2r2_rank4_sim012_adaptq75_floor002_ceil015_ram         4 0.12 0.50 0.75 0.02 0.15 2 0.67 ram"
+  "v2r2_rank8_sim012_adaptq75_floor002_ceil015_atom        8 0.12 0.50 0.75 0.02 0.15 2 0.67 atom"
+  "v2r2_rank8_sim012_adaptq75_floor002_ceil015_support050  8 0.12 0.50 0.75 0.02 0.15 2 0.50 ram"
 )
 
-echo "========== Running ARM-SVD Ablations =========="
-echo "Base model: ${BASE_MODEL}"
+log "========== Running ARM-SVD v2 Ablations =========="
+log "Build full models: ${BUILD_FULL_MODELS}"
+log "Output base: ${OUTPUT_BASE}"
+log "Base model: ${BASE_MODEL}"
 printf 'Task models:\n'
 printf '  %s\n' "${TASK_MODELS[@]}"
 echo
 
 for entry in "${ABLATIONS[@]}"; do
-  read -r TAG SVD_MAX_RANK SUBSPACE_SIM_THRESHOLD <<< "${entry}"
-  OUTPUT_ROOT="./MergedModel/ablations/${TAG}"
+  read -r TAG SVD_MAX_RANK SUBSPACE_SIM_THRESHOLD PRIVATE_SCALE ADAPT_Q ADAPT_FLOOR ADAPT_CEIL SHARED_MIN_AGENTS SHARED_MIN_SUPPORT PRIVATE_MODE <<< "${entry}"
+  OUTPUT_ROOT="${OUTPUT_BASE}/${TAG}"
+  EXTRA_ARGS=()
+  if [[ "${BUILD_FULL_MODELS}" != "1" ]]; then
+    EXTRA_ARGS+=(--save_diagnostics_only)
+  fi
 
-  echo "========== Running ${TAG} =========="
-  echo "svd_max_rank=${SVD_MAX_RANK} subspace_sim_threshold=${SUBSPACE_SIM_THRESHOLD}"
+  log "========== Running ${TAG} =========="
+  log "rank=${SVD_MAX_RANK} sim=${SUBSPACE_SIM_THRESHOLD} private_scale=${PRIVATE_SCALE} adapt_q=${ADAPT_Q} support=${SHARED_MIN_SUPPORT} private_mode=${PRIVATE_MODE}"
 
   python -u ram-main.py \
     --base_model "${BASE_MODEL}" \
     --task_models "${TASK_MODELS[@]}" \
     --merge_mode arm-svd \
     --skip_overlap_stats \
-    --save_diagnostics_only \
     --svd_max_rank "${SVD_MAX_RANK}" \
     --subspace_sim_threshold "${SUBSPACE_SIM_THRESHOLD}" \
-    --output_dir "${OUTPUT_ROOT}"
+    --private_scale "${PRIVATE_SCALE}" \
+    --adaptive_subspace_quantile "${ADAPT_Q}" \
+    --adaptive_subspace_floor "${ADAPT_FLOOR}" \
+    --adaptive_subspace_ceiling "${ADAPT_CEIL}" \
+    --shared_min_agents "${SHARED_MIN_AGENTS}" \
+    --shared_min_support "${SHARED_MIN_SUPPORT}" \
+    --private_merge_mode "${PRIVATE_MODE}" \
+    --output_dir "${OUTPUT_ROOT}" \
+    "${EXTRA_ARGS[@]}"
 
   DIAG_PATH="${OUTPUT_ROOT}/arm-svd/arm-svd_diagnostics.json"
   if [[ -f "${DIAG_PATH}" ]]; then
@@ -79,22 +103,23 @@ with open(diag_path, "r", encoding="utf-8") as handle:
 stats = payload["global"]
 print(
     f"[AblationSummary] {tag}: "
-    f"shared_clusters={stats['shared_clusters']}, "
-    f"shared_atoms={stats['shared_atoms']}, "
-    f"private_atoms={stats['private_atoms']}, "
-    f"mean_effective_rank={stats['mean_effective_rank']:.4f}, "
-    f"mean_abs_similarity={stats['mean_abs_similarity']:.4f}, "
-    f"raw_max_abs_similarity={stats.get('raw_max_abs_similarity', 0.0):.4f}, "
-    f"raw_mean_abs_similarity={stats.get('raw_mean_abs_similarity', 0.0):.4f}, "
+    f"shared_clusters={stats.get('shared_clusters', 0)}, "
+    f"shared_rejected={stats.get('shared_rejected_clusters', 0)}, "
+    f"shared_atoms={stats.get('shared_atoms', 0)}, "
+    f"private_atoms={stats.get('private_atoms', 0)}, "
+    f"mean_rank={stats.get('mean_effective_rank', 0.0):.4f}, "
+    f"mean_sim={stats.get('mean_abs_similarity', 0.0):.4f}, "
+    f"mean_eff_thr={stats.get('mean_effective_subspace_threshold', 0.0):.4f}, "
+    f"mean_gate={stats.get('mean_shared_gate', 0.0):.4f}, "
     f"raw_threshold_pairs={stats.get('raw_threshold_pairs', 0)}/{stats.get('raw_cross_agent_pairs', 0)}"
 )
 PY
   else
-    echo "[AblationSummary] ${TAG}: diagnostics file not found at ${DIAG_PATH}"
+    log "[AblationSummary] ${TAG}: diagnostics file not found at ${DIAG_PATH}"
   fi
 
-  echo "========== Finished ${TAG} =========="
+  log "========== Finished ${TAG} =========="
   echo
 done
 
-echo "========== All Ablations Finished =========="
+log "========== All ARM-SVD v2 Ablations Finished =========="
